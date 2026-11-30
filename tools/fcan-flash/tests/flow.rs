@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 
-use fcan_flash::{FLASH, FLASH_SIZE, Image, Link, Options, PAGE, flash};
+use fcan_flash::{APP_SIZE, FLASH, FLASH_SIZE, Image, Link, Options, PAGE, flash};
 
 struct FakeMaster {
     flash: Vec<u8>,
@@ -162,6 +162,17 @@ fn no_go_leaves_bootloader() {
 #[test]
 fn rejects_image_outside_flash() {
     assert!(Image::from_bin(&vec![0; FLASH_SIZE as usize + 1]).is_err());
+}
+
+#[test]
+fn settings_page_untouched() {
+    // образ во всю разрешённую длину - последняя страница не стирается
+    assert!(Image::from_bin(&vec![0; APP_SIZE as usize + 1]).is_err());
+    let img = Image::from_bin(&vec![1; APP_SIZE as usize]).unwrap();
+    let (r, link) = run(FakeMaster::new(), &img, true);
+    r.unwrap();
+    let m = link_inner(link);
+    assert!(m.flash[APP_SIZE as usize..].iter().all(|&b| b == 0x5A));
 }
 
 #[test]

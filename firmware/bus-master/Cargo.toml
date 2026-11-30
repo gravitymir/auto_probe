@@ -6,7 +6,7 @@ description = "H723 - мастер внутренней шины CAN FD (fcan_in
 
 [dependencies]
 # протокол шины - общий крейт узлов и мастера (fcan_internal/lib/fw/fcan)
-fcan = { git = "https://github.com/gravitymir/fcan_internal", rev = "61cfe76af7199ec5acfd3dbd87e54cd7c3c9b3f7", features = ["defmt"] }
+fcan = { git = "https://github.com/gravitymir/fcan_internal", rev = "0a2a5b2c0b7cb1e86e43f0e1232a221038c16360", features = ["defmt"] }
 cortex-m = { version = "0.7.9", features = ["critical-section-single-core"] }
 cortex-m-rt = "0.7.7"
 defmt = "1.1.1"

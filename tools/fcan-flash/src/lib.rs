@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 pub const FLASH: u32 = 0x0800_0000;
 pub const FLASH_SIZE: u32 = 128 * 1024;
 pub const PAGE: u32 = 2048;
+/// Последняя страница - настройки узла (ноль вольтметра): прошивка туда не
+/// заходит, утилита её не стирает.
+pub const APP_SIZE: u32 = FLASH_SIZE - PAGE;
 /// Больше за одну запись загрузчик не берёт.
 pub const CHUNK: usize = 256;
 
@@ -26,10 +29,10 @@ impl Image {
     fn from_parts(parts: &[(u32, &[u8])]) -> Result<Image, String> {
         let lo = parts.iter().map(|p| p.0).min().ok_or("в файле нет данных для флеша")?;
         let hi = parts.iter().map(|p| p.0 + p.1.len() as u32).max().unwrap_or(lo);
-        if lo < FLASH || hi > FLASH + FLASH_SIZE {
+        if lo < FLASH || hi > FLASH + APP_SIZE {
             return Err(format!(
-                "образ {lo:#010x}..{hi:#010x} не во флеше узла {FLASH:#010x}..{:#010x}",
-                FLASH + FLASH_SIZE
+                "образ {lo:#010x}..{hi:#010x} не во флеше узла {FLASH:#010x}..{:#010x}                  (последняя страница - настройки узла)",
+                FLASH + APP_SIZE
             ));
         }
         let start = lo - (lo - FLASH) % PAGE;

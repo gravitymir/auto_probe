@@ -280,6 +280,10 @@ fn frame_in(id: Id, data: &[u8]) {
                         say_wire(&w);
                     }
                 }
+                op::VOLT_ZERO => match r.data.first() {
+                    Some(1) => say!("{}: ноль снят и записан во флеш", who),
+                    _ => say!("{}: ноль снят, но во флеш не записан - после сброса снять заново", who),
+                },
                 _ => say!("{} [{}]: {} ок", who, r.seq, op_name(r.op)),
             }
         }
@@ -320,6 +324,7 @@ fn op_name(o: u8) -> &'static str {
         op::INFO => "info",
         op::LED => "led",
         op::RESET => "reset",
+        op::SILENT => "silent",
         op::VOLT_PERIOD => "period",
         op::VOLT_READ => "read",
         op::VOLT_ZERO => "zero",
@@ -526,6 +531,16 @@ fn unhex(t: &str, out: &mut [u8]) -> Option<usize> {
     Some(b.len() / 2)
 }
 
+/// Всем узлам: молчать `s` секунд (0 - снова говорить). Пока узел в
+/// ПЗУ-загрузчике, чужой кадр на шине тот принял бы за команду. Кадр с адресом 0
+/// (0x080) - не из кодов загрузчика, загрузчику его не шлём: только до `start`
+/// и после `go`/`stop`.
+async fn quiet(s: u16) {
+    command(node::BROADCAST, op::SILENT, &s.to_le_bytes()).await;
+    // ответы узлов - до того, как шина отойдёт загрузчику
+    embassy_time::Timer::after_millis(50).await;
+}
+
 async fn bl_run<'a>(mut w: impl Iterator<Item = &'a str>) {
     let sub = w.next().unwrap_or("");
     let a1 = w.next();
@@ -535,6 +550,7 @@ async fn bl_run<'a>(mut w: impl Iterator<Item = &'a str>) {
         "start" => match dec_u32(a1).filter(|&n| n < 16) {
             Some(n) => {
                 bl::stop();
+                quiet(bl::SILENT_S).await;
                 let booted = n == 0 || bl::boot(n as u8).await;
                 async {
                     let v = bl::sync().await?;
@@ -572,9 +588,14 @@ async fn bl_run<'a>(mut w: impl Iterator<Item = &'a str>) {
             }
             _ => return say("bl r ADDR LEN"),
         },
-        "go" => bl::go(hex_u32(a1).unwrap_or(0x0800_0000)).await.map(|_| t),
+        "go" => {
+            let r = bl::go(hex_u32(a1).unwrap_or(0x0800_0000)).await;
+            quiet(0).await;
+            r.map(|_| t)
+        }
         "stop" => {
             bl::stop();
+            quiet(0).await;
             Ok(t)
         }
         _ => {
