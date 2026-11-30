@@ -643,7 +643,7 @@ checksum = "a357d28ed41a50f9c765dbfe56cbc04a64e53e5fc58ba79fbc34c10ef3df831f"
 [[package]]
 name = "fcan"
 version = "0.1.0"
-source = "git+https://github.com/gravitymir/fcan_internal?rev=0a2a5b2c0b7cb1e86e43f0e1232a221038c16360#0a2a5b2c0b7cb1e86e43f0e1232a221038c16360"
+source = "git+https://github.com/gravitymir/fcan_internal?rev=1e92ec6aec3ea13ece5bc95926a790a1729bf6f5#1e92ec6aec3ea13ece5bc95926a790a1729bf6f5"
 dependencies = [
  "defmt 1.2.0",
 ]
