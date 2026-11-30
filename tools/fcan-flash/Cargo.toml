@@ -1,0 +1,9 @@
+[package]
+name = "fcan-flash"
+version = "0.1.0"
+edition = "2024"
+description = "Прошивка узла fcan_internal по внутренней шине через мастер H723 (bus-master, команды bl)"
+
+[dependencies]
+object = { version = "0.36", default-features = false, features = ["read_core", "elf", "std"] }
+serialport = { version = "4", default-features = false }

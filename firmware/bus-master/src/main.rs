@@ -31,6 +31,8 @@ use fcan::{Class, Command, Id, NodeInfo, Reply, VoltSample, WireKind, WireReport
 use heapless::String;
 use {defmt_rtt as _, panic_probe as _};
 
+mod bl;
+
 bind_interrupts!(struct Irqs {
     OTG_HS => usb::InterruptHandler<USB_OTG_HS>;
     FDCAN2_IT0 => can::IT0InterruptHandler<FDCAN2>;
@@ -39,7 +41,7 @@ bind_interrupts!(struct Irqs {
 
 /// Кадр на шину.
 struct Out {
-    id: Id,
+    id: u16,
     len: usize,
     data: [u8; 64],
 }
@@ -117,7 +119,8 @@ async fn main(spawner: Spawner) {
     };
     let reader = async {
         let mut buf = [0u8; 64];
-        let mut line = [0u8; 80];
+        // `bl w` - адрес и 256 байт в hex
+        let mut line = [0u8; 640];
         let mut len = 0usize;
         loop {
             receiver.wait_connection().await;
@@ -179,6 +182,11 @@ fn clocks() -> Config {
 }
 
 async fn send(id: Id, data: &[u8]) {
+    send_raw(id.raw(), data).await;
+}
+
+/// Кадр с любым 11-битным идентификатором - для ПЗУ-загрузчика.
+async fn send_raw(id: u16, data: &[u8]) {
     let mut o = Out { id, len: data.len(), data: [0; 64] };
     o.data[..data.len()].copy_from_slice(data);
     TX.send(o).await;
@@ -196,7 +204,7 @@ async fn can_tx(mut tx: CanTx<'static>) {
     loop {
         let o = TX.receive().await;
         let len = fcan::fd_len(o.len).unwrap_or(64);
-        let Some(sid) = embedded_can::StandardId::new(o.id.raw()) else { continue };
+        let Some(sid) = embedded_can::StandardId::new(o.id) else { continue };
         let Ok(frame) = FdFrame::new(Header::new_fd(sid.into(), len as u8, false, true), &o.data[..len]) else {
             continue;
         };
@@ -217,8 +225,13 @@ async fn can_rx(mut rx: CanRx<'static>) {
         };
         let frame = env.frame;
         let embedded_can::Id::Standard(sid) = *frame.id() else { continue };
-        let Some(id) = Id::from_raw(sid.as_raw()) else { continue };
         let n = (frame.header().len() as usize).min(frame.data().len());
+        // узел в ПЗУ-загрузчике: его кадры - коды команд 0x00..0x92, не `fcan`
+        if bl::ACTIVE.load(Ordering::Relaxed) && sid.as_raw() <= 0xff {
+            bl::push(sid.as_raw(), &frame.data()[..n]);
+            continue;
+        }
+        let Some(id) = Id::from_raw(sid.as_raw()) else { continue };
         frame_in(id, &frame.data()[..n]);
     }
 }
@@ -283,7 +296,10 @@ fn frame_in(id: Id, data: &[u8]) {
             }
             _ => {}
         },
-        Class::Boot if id.channel == 1 => say!("{}: ушёл в ПЗУ-загрузчик", who),
+        Class::Boot if id.channel == 1 => {
+            bl::BOOTED.signal(id.node);
+            say!("{}: ушёл в ПЗУ-загрузчик", who);
+        }
         _ => {}
     }
 }
@@ -395,11 +411,25 @@ const HELP: &[&str] = &[
     "boot N               - узел N в ПЗУ-загрузчик (прошивка по шине)",
     "period MS            - вольтметр шлёт U раз в MS мс (0 - стоп)",
     "read | zero | wire   - вольтметр: замер, снять ноль, что за провод",
+    "bl ...               - прошивка узла по шине (утилита fcan-flash), bl - подробно",
+];
+
+const BL_HELP: &[&str] = &[
+    "bl start N           - узел N в загрузчик и связь с ним (N=0 - узел уже там)",
+    "bl erase FIRST COUNT - стереть страницы флеша (по 2 КБ у G0B1)",
+    "bl w ADDR HEX        - записать до 256 байт и прочитать обратно (ADDR в hex)",
+    "bl r ADDR LEN        - прочитать до 256 байт",
+    "bl go [ADDR]         - запустить прошивку (08000000)",
+    "bl stop              - бросить загрузчик, кадры снова как fcan",
+    "ответ всегда одной строкой: bl ok ... | bl err ...",
 ];
 
 async fn run(line: &str) {
     let mut w = line.split_ascii_whitespace();
     let cmd = w.next().unwrap_or("");
+    if cmd == "bl" {
+        return bl_run(w).await;
+    }
     let mut nums = [0u32; 4];
     let mut k = 0;
     for t in w {
@@ -461,4 +491,96 @@ async fn run(line: &str) {
         "wire" => command(node::VOLT, op::VOLT_WIRE, &[]).await,
         _ => say("неизвестная команда, help"),
     }
+}
+
+type BlLine = String<600>;
+
+fn bl_say(r: Result<BlLine, bl::Error>) {
+    match r {
+        Ok(t) if t.is_empty() => say("bl ok"),
+        // длиннее строки `say!` (hex от `bl r`)
+        Ok(t) => {
+            let _ = CONSOLE.try_write(b"bl ok ");
+            say(&t);
+        }
+        Err(e) => say!("bl err {}", e.text()),
+    }
+}
+
+fn hex_u32(t: Option<&str>) -> Option<u32> {
+    u32::from_str_radix(t?, 16).ok()
+}
+
+fn dec_u32(t: Option<&str>) -> Option<u32> {
+    t?.parse().ok()
+}
+
+fn unhex(t: &str, out: &mut [u8]) -> Option<usize> {
+    let b = t.as_bytes();
+    if b.len() % 2 != 0 || b.len() / 2 > out.len() {
+        return None;
+    }
+    for (i, p) in b.chunks(2).enumerate() {
+        out[i] = u8::from_str_radix(core::str::from_utf8(p).ok()?, 16).ok()?;
+    }
+    Some(b.len() / 2)
+}
+
+async fn bl_run<'a>(mut w: impl Iterator<Item = &'a str>) {
+    let sub = w.next().unwrap_or("");
+    let a1 = w.next();
+    let a2 = w.next();
+    let mut t = BlLine::new();
+    let r = match sub {
+        "start" => match dec_u32(a1).filter(|&n| n < 16) {
+            Some(n) => {
+                bl::stop();
+                let booted = n == 0 || bl::boot(n as u8).await;
+                async {
+                    let v = bl::sync().await?;
+                    let pid = bl::get_id().await?;
+                    let _ = write!(t, "загрузчик v{}.{}, кристалл {:03x}", v >> 4, v & 0x0f, pid);
+                    if !booted {
+                        let _ = write!(t, " (узел не подтвердил BOOT - был уже в загрузчике?)");
+                    }
+                    Ok(t)
+                }
+                .await
+            }
+            None => return say("bl start N"),
+        },
+        "erase" => match (dec_u32(a1), dec_u32(a2)) {
+            (Some(f), Some(c)) if c > 0 && f + c <= 256 => bl::erase(f as u16, c as u16).await.map(|_| t),
+            _ => return say("bl erase FIRST COUNT"),
+        },
+        "w" => {
+            let mut d = [0u8; 256];
+            match (hex_u32(a1), a2.and_then(|h| unhex(h, &mut d))) {
+                (Some(a), Some(n)) if n > 0 => bl::write_verify(a, &d[..n]).await.map(|_| t),
+                _ => return say("bl w ADDR HEX - адрес кратен 8, до 256 байт"),
+            }
+        }
+        "r" => match (hex_u32(a1), dec_u32(a2)) {
+            (Some(a), Some(n)) if (1..=256).contains(&n) => {
+                let mut d = [0u8; 256];
+                bl::read(a, &mut d[..n as usize]).await.map(|_| {
+                    for b in &d[..n as usize] {
+                        let _ = write!(t, "{:02x}", b);
+                    }
+                    t
+                })
+            }
+            _ => return say("bl r ADDR LEN"),
+        },
+        "go" => bl::go(hex_u32(a1).unwrap_or(0x0800_0000)).await.map(|_| t),
+        "stop" => {
+            bl::stop();
+            Ok(t)
+        }
+        _ => {
+            BL_HELP.iter().for_each(|s| say(s));
+            return;
+        }
+    };
+    bl_say(r);
 }
