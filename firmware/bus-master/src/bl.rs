@@ -39,8 +39,14 @@ const PAGES_PER_ERASE: usize = 31;
 /// (выдернули USB посреди прошивки); прошивка вольтметра идёт секунды.
 pub const SILENT_S: u16 = 300;
 
+/// Уникальный номер кристалла G0B1 (RM0444, 96 бит) - тот же, что узел шлёт в
+/// `NodeInfo` (embassy читает его отсюда же, байт за байтом).
+const UID_ADDR: u32 = 0x1FFF_7590;
+
 /// Пока поднят - кадры с идентификатором до 0xFF идут сюда, а не в разбор `fcan`.
 pub static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// `bl start` прошёл все проверки - можно стирать и писать.
+pub static READY: AtomicBool = AtomicBool::new(false);
 /// Узел подтвердил уход в загрузчик (класс 14, канал 1) - адрес узла.
 pub static BOOTED: Signal<CriticalSectionRawMutex, u8> = Signal::new();
 
@@ -235,6 +241,14 @@ pub async fn read(addr: u32, out: &mut [u8]) -> Result<(), Error> {
     ack(READ, 200).await
 }
 
+/// Номер кристалла узла в загрузчике - сверить, тот ли это узел.
+/// Область uid вне флеша; если ПЗУ её читать не даёт - `Nack`.
+pub async fn read_uid() -> Result<[u8; 12], Error> {
+    let mut u = [0u8; 12];
+    read(UID_ADDR, &mut u).await?;
+    Ok(u)
+}
+
 /// Записать и прочитать обратно.
 pub async fn write_verify(addr: u32, data: &[u8]) -> Result<(), Error> {
     write(addr, data).await?;
@@ -254,10 +268,12 @@ pub async fn go(addr: u32) -> Result<(), Error> {
     }
     .await;
     ACTIVE.store(false, Ordering::Relaxed);
+    READY.store(false, Ordering::Relaxed);
     r
 }
 
 pub fn stop() {
     ACTIVE.store(false, Ordering::Relaxed);
+    READY.store(false, Ordering::Relaxed);
     drain();
 }

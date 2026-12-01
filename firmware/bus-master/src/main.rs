@@ -55,6 +55,11 @@ static CONSOLE: Pipe<CriticalSectionRawMutex, 4096> = Pipe::new();
 /// Узлы, ответившие на поиск, по адресу.
 static NODES: Mutex<CriticalSectionRawMutex, RefCell<[Option<NodeInfo>; 16]>> = Mutex::new(RefCell::new([None; 16]));
 static SEQ: AtomicU8 = AtomicU8::new(0);
+/// Адреса, на которых слышен двойник (бит на адрес): по двум номерам
+/// кристалла на поиск или по флагу в `NodeInfo`. Сбрасывается поиском.
+static TWINS: Mutex<CriticalSectionRawMutex, core::cell::Cell<u16>> = Mutex::new(core::cell::Cell::new(0));
+/// Кто подтвердил последний SILENT (бит на адрес).
+static SILENT_ACK: Mutex<CriticalSectionRawMutex, core::cell::Cell<u16>> = Mutex::new(core::cell::Cell::new(0));
 /// Какому вольтметру идут read/zero/wire/period/scope (команда `volt N`).
 static VOLT: AtomicU8 = AtomicU8::new(node::VOLT);
 
@@ -291,6 +296,9 @@ fn discovered(i: NodeInfo) {
         (twin, free)
     });
     say_info(&i);
+    if twin.is_some() || i.flags & node_flag::ADDR_CONFLICT != 0 {
+        TWINS.lock(|c| c.set(c.get() | 1 << a));
+    }
     if let Some(o) = twin {
         let mut l = Line::new();
         let _ = write!(l, "!! на адресе {} два узла: ", a);
@@ -319,6 +327,13 @@ fn frame_in(id: Id, data: &[u8]) {
         }
         Class::Reply => {
             let Ok(r) = Reply::read(data) else { return };
+            // SILENT шлётся всем - ответы не печатаем, только отмечаем, кто замолчал
+            if r.op == op::SILENT {
+                if r.status == 0 {
+                    SILENT_ACK.lock(|c| c.set(c.get() | 1 << (id.node & 0x0f)));
+                }
+                return;
+            }
             if r.status != 0 {
                 say!("{} [{}]: {} -> ошибка: {}", who, r.seq, op_name(r.op), status_name(r.status));
                 return;
@@ -408,7 +423,7 @@ impl core::fmt::Display for Who {
     }
 }
 
-fn uid_hex(l: &mut Line, uid: &[u8; 12]) {
+fn uid_hex(l: &mut impl core::fmt::Write, uid: &[u8; 12]) {
     for b in uid {
         let _ = write!(l, "{:02x}", b);
     }
@@ -723,8 +738,7 @@ async fn run(line: &str) {
     match cmd {
         "help" | "?" => HELP.iter().for_each(|s| say(s)),
         "scan" => {
-            NODES.lock(|t| *t.borrow_mut() = [None; 16]);
-            send(Id::new(Class::Discover, node::BROADCAST, 0), &[]).await;
+            scan_send().await;
             say("поиск отправлен");
         }
         "nodes" => {
@@ -781,6 +795,9 @@ fn volt() -> u8 {
 
 type BlLine = String<600>;
 
+/// Начало флеша узла - отсюда стартует прошивка.
+const FLASH_START: u32 = 0x0800_0000;
+
 fn bl_say(r: Result<BlLine, bl::Error>) {
     match r {
         Ok(t) if t.is_empty() => say("bl ok"),
@@ -812,14 +829,64 @@ fn unhex(t: &str, out: &mut [u8]) -> Option<usize> {
     Some(b.len() / 2)
 }
 
+/// Поиск с чистого листа: таблица узлов и отметки двойников - заново.
+async fn scan_send() {
+    NODES.lock(|t| *t.borrow_mut() = [None; 16]);
+    TWINS.lock(|c| c.set(0));
+    send(Id::new(Class::Discover, node::BROADCAST, 0), &[]).await;
+}
+
+/// Узлы, известные по поиску (бит на адрес).
+fn known_nodes() -> u16 {
+    NODES.lock(|t| t.borrow().iter().enumerate().filter(|(_, e)| e.is_some()).fold(0, |m, (i, _)| m | 1 << i))
+}
+
 /// Всем узлам: молчать `s` секунд (0 - снова говорить). Пока узел в
 /// ПЗУ-загрузчике, чужой кадр на шине тот принял бы за команду. Кадр с адресом 0
 /// (0x080) - не из кодов загрузчика, загрузчику его не шлём: только до `start`
-/// и после `go`/`stop`.
-async fn quiet(s: u16) {
+/// и после `go`/`stop`. Возвращает известные по поиску узлы, которые не
+/// подтвердили (бит на адрес): старая прошивка без SILENT, узел завис.
+async fn quiet(s: u16) -> u16 {
+    SILENT_ACK.lock(|c| c.set(0));
     command(node::BROADCAST, op::SILENT, &s.to_le_bytes()).await;
     // ответы узлов - до того, как шина отойдёт загрузчику
-    embassy_time::Timer::after_millis(50).await;
+    embassy_time::Timer::after_millis(100).await;
+    known_nodes() & !SILENT_ACK.lock(|c| c.get())
+}
+
+/// Перед прошивкой узла `n` (0 - узел уже в загрузчике): свежий поиск, на
+/// адресе один узел, все известные узлы замолчали. `Err` - строка `bl err`.
+/// `Ok` - номер кристалла, которого ждём в загрузчике.
+async fn bl_precheck(n: u8) -> Result<Option<[u8; 12]>, BlLine> {
+    let mut e = BlLine::new();
+    let mut expect = None;
+    if n != 0 {
+        scan_send().await;
+        // ответы на поиск - до 93 мс (fcan::discover_slot)
+        embassy_time::Timer::after_millis(150).await;
+        if TWINS.lock(|c| c.get()) & 1 << n != 0 {
+            let _ = write!(e, "на адресе {} два узла - сначала развести (addr UID N), иначе в загрузчик уйдут оба", n);
+            return Err(e);
+        }
+        match NODES.lock(|t| t.borrow()[n as usize]) {
+            Some(i) => expect = Some(i.uid),
+            None => {
+                let _ = write!(e, "узел {} не ответил на поиск", n);
+                return Err(e);
+            }
+        }
+    }
+    let missing = quiet(bl::SILENT_S).await;
+    if missing != 0 {
+        quiet(0).await;
+        let _ = write!(e, "не замолчали (SILENT) -");
+        for a in (0..16u8).filter(|a| missing & 1 << a != 0) {
+            let _ = write!(e, " {} (адрес {})", Who(a), a);
+        }
+        let _ = write!(e, "; старая прошивка? загрузчик принял бы их кадры за команды");
+        return Err(e);
+    }
+    Ok(expect)
 }
 
 async fn bl_run<'a>(mut w: impl Iterator<Item = &'a str>) {
@@ -830,22 +897,66 @@ async fn bl_run<'a>(mut w: impl Iterator<Item = &'a str>) {
     let r = match sub {
         "start" => match dec_u32(a1).filter(|&n| n < 16) {
             Some(n) => {
+                let n = n as u8;
                 bl::stop();
-                quiet(bl::SILENT_S).await;
-                let booted = n == 0 || bl::boot(n as u8).await;
-                async {
+                let expect = match bl_precheck(n).await {
+                    Ok(u) => u,
+                    Err(e) => {
+                        let _ = CONSOLE.try_write(b"bl err ");
+                        return say(&e);
+                    }
+                };
+                let booted = n == 0 || bl::boot(n).await;
+                let r = async {
                     let v = bl::sync().await?;
                     let pid = bl::get_id().await?;
                     let _ = write!(t, "загрузчик v{}.{}, кристалл {:03x}", v >> 4, v & 0x0f, pid);
                     if !booted {
                         let _ = write!(t, " (узел не подтвердил BOOT - был уже в загрузчике?)");
                     }
-                    Ok(t)
+                    Ok::<_, bl::Error>(bl::read_uid().await)
                 }
-                .await
+                .await;
+                match r {
+                    Err(e) => Err(e),
+                    Ok(uid) => match (expect, uid) {
+                        (Some(want), Ok(got)) if got != want => {
+                            // не тот узел - ничего не стираем, отпускаем его в его прошивку
+                            let _ = bl::go(FLASH_START).await;
+                            quiet(0).await;
+                            let mut e = BlLine::new();
+                            let _ = write!(e, "bl err в загрузчике не тот узел: uid ");
+                            uid_hex(&mut e, &got);
+                            let _ = write!(e, ", а на адресе {} отвечал ", n);
+                            uid_hex(&mut e, &want);
+                            let _ = write!(e, " - отпущен, ничего не стёрто");
+                            return say(&e);
+                        }
+                        (Some(_), Ok(_)) => {
+                            let _ = write!(t, ", uid сверен");
+                            bl::READY.store(true, Ordering::Relaxed);
+                            Ok(t)
+                        }
+                        (Some(_), Err(_)) => {
+                            // загрузчик не дал прочитать область uid - остаётся адресный BOOT
+                            let _ = write!(t, ", uid не прочитать - не сверен");
+                            bl::READY.store(true, Ordering::Relaxed);
+                            Ok(t)
+                        }
+                        (None, uid) => {
+                            if let Ok(u) = uid {
+                                let _ = write!(t, ", uid ");
+                                uid_hex(&mut t, &u);
+                            }
+                            bl::READY.store(true, Ordering::Relaxed);
+                            Ok(t)
+                        }
+                    },
+                }
             }
             None => return say("bl start N"),
         },
+        "erase" | "w" if !bl::READY.load(Ordering::Relaxed) => return say("bl err сначала bl start N"),
         "erase" => match (dec_u32(a1), dec_u32(a2)) {
             (Some(f), Some(c)) if c > 0 && f + c <= 256 => bl::erase(f as u16, c as u16).await.map(|_| t),
             _ => return say("bl erase FIRST COUNT"),
@@ -870,7 +981,7 @@ async fn bl_run<'a>(mut w: impl Iterator<Item = &'a str>) {
             _ => return say("bl r ADDR LEN"),
         },
         "go" => {
-            let r = bl::go(hex_u32(a1).unwrap_or(0x0800_0000)).await;
+            let r = bl::go(hex_u32(a1).unwrap_or(FLASH_START)).await;
             quiet(0).await;
             r.map(|_| t)
         }
